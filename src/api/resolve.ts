@@ -40,15 +40,21 @@ export async function resolveChat(
   opts: { create?: boolean } = {},
 ): Promise<{ chatId: string | null; name?: string; userHuid?: string }> {
   if (/^[0-9a-f-]{36}$/i.test(chatIdOrName)) {
-    // Ambiguous on purpose: a 36-char UUID is either a chat/thread id or a person's huid.
-    // Only a huid has a profile, so a profile means "person". No profile means the caller
-    // passed a chat/thread id — returning it raw is correct, and the send/read layer is the
-    // one place that can tell a chat from a thread (see getChatKeyIds), so existence is
-    // verified there rather than guessed here.
-    const [person] = await new UserApi(client).getProfilesByHuid([chatIdOrName]);
+    const chats = await new ChatsApi(client).listChats();
+    // The saved-messages chat can share its ID with the current user's HUID.
+    const exactChat = chats.find((c) => c.group_chat_id?.toLowerCase() === chatIdOrName.toLowerCase());
+    if (exactChat) return { chatId: exactChat.group_chat_id, name: exactChat.name };
+
+    const userApi = new UserApi(client);
+    const [person] = await userApi.getProfilesByHuid([chatIdOrName]);
+    // Threads may be absent from the list. The send/read layer validates raw IDs.
     if (!person) return { chatId: chatIdOrName };
-    const dm = (await new ChatsApi(client).listChats())
-      .find((c) => c.chat_type === "chat" && c.member_huids?.includes(person.user_huid));
+    const self = await userApi.getSelfProfile();
+    if (!self?.user_huid) throw new Error("Could not verify the current user's HUID.");
+    // A partial chat list may omit notes. The owner's HUID matches every DM they are in.
+    if (person.user_huid === self.user_huid) return { chatId: chatIdOrName };
+
+    const dm = chats.find((c) => c.chat_type === "chat" && c.member_huids?.includes(person.user_huid));
     if (dm) return { chatId: dm.group_chat_id, name: person.name, userHuid: person.user_huid };
     return openDm(client, person, opts);
   }
