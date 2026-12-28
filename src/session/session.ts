@@ -259,8 +259,9 @@ export class ExpressSession extends EventEmitter {
       return;
     }
 
-    // Live push: a new message in a subscribed chat (carries no decryption key)
-    if (ref == null && frame.event === "message_new") {
+    // Live push: a new message in a subscribed chat (carries no decryption key).
+    // app_event — bot notifications (alerts, service cards); same activity flow.
+    if (ref == null && (frame.event === "message_new" || frame.event === "app_event")) {
       const p = frame.payload as Record<string, unknown>;
       const chatId = (p.group_chat_id as string) ?? frame.topic.replace("groupchat:", "");
       const activity: SessionActivity = {

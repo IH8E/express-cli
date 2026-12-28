@@ -4,9 +4,20 @@ import { loadApigwKeys } from "../auth/keys.js";
 import { ApiClient } from "./client.js";
 import { mentionTokensToHuids, type WireMention } from "./mentions.js";
 
+/** Bot app_events (alerts, bot notifications) wrap an inner encrypted blob:
+ *  payload = { event: <base64 nonce||ciphertext>, event_type: "bot_notification", meta }.
+ *  `event` is optional in the type: malformed envelopes must surface an error, not crash. */
+export interface AppEventEnvelope {
+  event?: string;
+  event_type?: string;
+  meta?: unknown;
+}
+
 export interface HistoryMessage {
   sync_id: string;
-  payload: string;
+  /** message_new: base64 nonce||ciphertext of the payload JSON.
+   *  app_event: an envelope object with the encrypted blob under `event`. */
+  payload: string | AppEventEnvelope;
   key: { algo: string; key: string; key_id: string };
   sender: string;
   sender_key_id: string;
@@ -115,7 +126,11 @@ function decryptMessage(
 
 /** Open a message payload with its already-unboxed symmetric key (an edit reuses that key). */
 export function decryptWithKey(msg: HistoryMessage, symmetricKey: Uint8Array): DecryptedPayload {
-  const payloadRaw = Uint8Array.from(Buffer.from(msg.payload, "base64"));
+  // app_events nest the encrypted blob under payload.event (verified live: same nonce-prefixed
+  // XChaCha20-Poly1305, AAD `${group_chat_id}:${sync_id}`, botx notification JSON inside).
+  const blob = typeof msg.payload === "string" ? msg.payload : msg.payload?.event;
+  if (!blob) throw new Error("app_event payload carries no encrypted event blob");
+  const payloadRaw = Uint8Array.from(Buffer.from(blob, "base64"));
   const msgNonce = payloadRaw.slice(0, sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
   const msgCiphertext = payloadRaw.slice(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
 
@@ -125,7 +140,8 @@ export function decryptWithKey(msg: HistoryMessage, symmetricKey: Uint8Array): D
   return JSON.parse(new TextDecoder().decode(plaintext)) as DecryptedPayload;
 }
 
-/** Shape of the decrypted wire payload (text, image or file message). */
+/** Shape of the decrypted wire payload (text, image or file message); bot app_events
+ *  reuse the same envelope with the alert text in `body`. */
 export interface DecryptedPayload {
   type?: string;
   body?: string;
@@ -147,14 +163,25 @@ export interface DecryptedPayload {
   mentions?: WireMention[];
 }
 
+/** Message text for a decrypted event. app_event (bot notification) payloads carry the
+ *  alert text in `body`; an unfamiliar shape falls back to the raw decrypted JSON so the
+ *  content is never lost. */
+function extractBody(msg: HistoryMessage, payload: DecryptedPayload): string {
+  if (msg.event_type !== "app_event") return payload.body ?? "";
+  if (typeof payload.body === "string" && payload.body) return payload.body;
+  return JSON.stringify(payload);
+}
+
 function toDecrypted(msg: HistoryMessage, payload: DecryptedPayload): DecryptedMessage {
   const base: DecryptedMessage = {
     sync_id: msg.sync_id,
-    body: "",
+    body: extractBody(msg, payload),
     sender: msg.sender ?? "",
     inserted_at: msg.inserted_at,
     decrypted: true,
-    type: payload.type,
+    // Bot app_events are tagged with their event_type so agents can tell alerts from messages;
+    // normal messages keep the payload kind (text/image/file).
+    type: msg.event_type === "app_event" ? "app_event" : payload.type,
     edited_at: msg.edited_at ?? undefined,
     thread_started: msg.meta?.thread_started === true ? true : undefined,
     reactions: msg.meta?.activities?.reaction_counters ?? undefined,
@@ -181,7 +208,7 @@ function toDecrypted(msg: HistoryMessage, payload: DecryptedPayload): DecryptedM
   const reply: ReplyRef | undefined = r?.sync_id
     ? { sync_id: r.sync_id, sender: r.payload?.from ?? "", body: r.payload?.body ?? "" }
     : undefined;
-  return { ...base, body: mentionTokensToHuids(payload.body ?? "", payload.mentions), image, attachment, reply };
+  return { ...base, body: mentionTokensToHuids(base.body, payload.mentions), image, attachment, reply };
 }
 
 export function getSenderPublicKey(
@@ -223,7 +250,12 @@ export async function decryptMessages(
 ): Promise<DecryptedMessage[]> {
   await sodium.ready;
   const ctsKey = apigwKeys.ctsKey ?? apigwKeys.encryptionKey;
-  const messages = events.filter((e) => e.event_type === "message_new" && e.payload && e.key);
+  // message_new — normal messages; app_event — bot notifications (alerts, service cards).
+  // Both carry an encrypted payload + boxed key, so both decrypt here (payload may be
+  // a base64 string or, for app_events, an envelope object).
+  const messages = events.filter(
+    (e) => (e.event_type === "message_new" || e.event_type === "app_event") && e.payload && e.key,
+  );
   if (messages.length === 0) return [];
 
   const keyMap = await fetchKeyMap(messages, client);

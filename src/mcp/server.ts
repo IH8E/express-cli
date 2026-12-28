@@ -79,7 +79,7 @@ async function ensureAuth(): Promise<boolean> {
 
 interface Incoming {
   seq: number; syncId: string; chatId: string; sender: string; body: string; time: string; decrypted: boolean;
-  image?: string; attachment?: FileAttachment; reply?: ReplyRef;
+  image?: string; attachment?: FileAttachment; reply?: ReplyRef; type?: string;
 }
 
 /** Buffers incoming messages so `wait_for_messages` can hand an agent everything
@@ -91,7 +91,7 @@ export class Inbox {
   private waiters: Array<() => void> = [];
 
   add(m: SessionMessage): void {
-    this.buf.push({ seq: ++this.seq, syncId: m.syncId, chatId: m.chatId, sender: m.sender, body: m.body, time: m.insertedAt, decrypted: m.decrypted, image: m.image?.fileName, attachment: m.attachment, reply: m.reply });
+    this.buf.push({ seq: ++this.seq, syncId: m.syncId, chatId: m.chatId, sender: m.sender, body: m.body, time: m.insertedAt, decrypted: m.decrypted, image: m.image?.fileName, attachment: m.attachment, reply: m.reply, type: m.type });
     if (this.buf.length > 500) this.buf.splice(0, this.buf.length - 500);
     const woken = this.waiters; this.waiters = []; woken.forEach((fn) => fn());
   }
@@ -165,12 +165,15 @@ interface NormalizeInput {
   error?: string; insertedAt: string; image?: { fileName: string };
   attachment?: { fileName: string; mimeType?: string; fileSize?: number };
   thread_started?: boolean; reactions?: string; reply?: ReplyRef; editedAt?: string;
+  /** Payload/event kind ("text", "app_event"…); bot alerts surface as app_event. */
+  type?: string;
 }
 
 const fromDecrypted = (chatId: string, m: DecryptedMessage): NormalizeInput => ({
   chatId, syncId: m.sync_id, sender: m.sender, body: m.body, decrypted: m.decrypted,
   error: m.error, insertedAt: m.inserted_at, image: m.image, attachment: m.attachment,
   thread_started: m.thread_started, reactions: m.reactions, reply: m.reply, editedAt: m.edited_at,
+  type: m.type,
 });
 
 /** One shape for messages_list and wait_for_messages (WISHLIST #10): names, local time,
@@ -244,6 +247,7 @@ export function makeNormalizer(deps: McpToolDeps) {
           text: renderMentions(i.reply.body).slice(0, 200),
         } : undefined,
         edited_at: i.editedAt,
+        type: i.type || undefined,
       };
     });
   };
@@ -867,7 +871,7 @@ export function registerTools(server: McpServer, deps: McpToolDeps): void {
     const messages = await normalize(items.map((i) => ({
       chatId: i.chatId, syncId: i.syncId, sender: i.sender, body: i.body,
       decrypted: i.decrypted, insertedAt: i.time, image: i.image ? { fileName: i.image } : undefined,
-      attachment: i.attachment, reply: i.reply,
+      attachment: i.attachment, reply: i.reply, type: i.type,
     })));
     return ok({ connected: isSessionReady(), count: items.length, messages });
   });
