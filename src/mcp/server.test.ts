@@ -294,6 +294,56 @@ test("image message decrypts to a downloadable attachment keyed by the message k
   assert.equal(Buffer.from(sodium.crypto_generichash(32, pt, null)).toString("base64"), msg.attachment!.fileHash);
 });
 
+test("app_event (bot alert) decrypts the nested event blob with body or raw JSON fallback", async () => {
+  const sodium = (await import("libsodium-wrappers-sumo")).default;
+  await sodium.ready;
+  const nacl = (await import("tweetnacl")).default;
+  const { decryptMessages } = await import("../api/decrypt.js");
+
+  const sender = nacl.box.keyPair();
+  const me = nacl.box.keyPair();
+  const msgKey = sodium.crypto_secretstream_xchacha20poly1305_keygen();
+  const chatId = "6cfce56c-56b5-5290-996e-f68b44f4dd82";
+
+  // Real app_event envelope (verified live): payload = { event: <base64>, event_type, meta },
+  // the event blob decrypts like a normal message (nonce||ct, AAD chatId:syncId).
+  const makeEvent = (syncId: string, inner: object, opts: { noBlob?: boolean; stringPayload?: boolean } = {}) => {
+    const nonce = sodium.randombytes_buf(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(
+      JSON.stringify(inner), new Uint8Array(Buffer.from(`${chatId}:${syncId}`)), null, nonce, msgKey);
+    const boxNonce = nacl.randomBytes(nacl.box.nonceLength);
+    const blob = Buffer.concat([nonce, ct]).toString("base64");
+    return {
+      sync_id: syncId, group_chat_id: chatId, sender: "bot-huid", sender_key_id: "sender-key",
+      inserted_at: "2026-12-28T08:19:58Z", event_type: "app_event",
+      payload: opts.noBlob
+        ? { event_type: "bot_notification", meta: {} } // malformed: nothing to decrypt
+        : opts.stringPayload ? blob : { event: blob, event_type: "bot_notification", meta: {} },
+      key: { algo: "xsalsa20:xchacha20_aead_ietf", key_id: "my-key", key: Buffer.concat([boxNonce, nacl.box(msgKey, boxNonce, me.publicKey, sender.secretKey)]).toString("base64") },
+    };
+  };
+  const keys = { ctsKey: { keyId: "my-key", privateKey: me.secretKey, publicKey: me.publicKey } } as never;
+  const client = { get: async () => [{ id: "sender-key", body: Buffer.from(sender.publicKey).toString("base64"), user_huid: "bot-huid" }] } as never;
+
+  const events = [
+    makeEvent("app-1", { status: "ok", body: "🚨 K8S - Высокое потребление CPU" }),
+    makeEvent("app-2", { status: "ok", commands: [] }), // no body field
+    makeEvent("app-3", { status: "ok" }, { noBlob: true }), // malformed envelope
+    { ...makeEvent("msg-1", { type: "text", body: "обычное сообщение" }, { stringPayload: true }), event_type: "message_new" },
+  ];
+
+  const msgs = await decryptMessages(events, keys, client);
+  assert.equal(msgs.length, 4, "app_events must not be dropped from the list");
+  assert.equal(msgs[0].decrypted, true, msgs[0].error);
+  assert.equal(msgs[0].body, "🚨 K8S - Высокое потребление CPU");
+  assert.equal(msgs[0].type, "app_event");
+  assert.ok(msgs[1].decrypted && msgs[1].body.includes("commands"), "botx body-less payload falls back to raw JSON");
+  assert.equal(msgs[2].decrypted, false, "malformed app_event surfaces an error instead of vanishing");
+  assert.match(msgs[2].error!, /no encrypted event blob/);
+  assert.equal(msgs[3].body, "обычное сообщение");
+  assert.equal(msgs[3].type, "text", "plain message_new keeps the payload kind");
+});
+
 // Legacy envelope: payload-level keys[] (nacl.box nonce||ct to our key_id).
 test("unboxStreamKey recovers a key from payload keys[] and rejects foreign key_ids", async () => {
   const nacl = (await import("tweetnacl")).default;
